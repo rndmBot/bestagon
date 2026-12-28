@@ -10,10 +10,6 @@ class AggregateTypeNotRegisteredError(BestagonError):
     pass
 
 
-class AggregateVersionError(BestagonError):
-    pass
-
-
 class CanonicAggregateTypeAlreadyRegisteredError(BestagonError):
     pass
 
