@@ -12,6 +12,7 @@ from bestagon.core.mapper import to_domain_message
 from bestagon.core.message import DomainEvent, DomainEventMetadata, CommandMetadata
 from bestagon.core.registry import event_type_registry
 from bestagon.core.repository import EventSourcedRepository
+from bestagon.core.signal import Signal
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +37,11 @@ class EventProcessor(ABC):
 
     @abstractmethod
     def get_event_processor_name(self) -> str:
-        # TODO - smells
+        # TODO - it still a problem, a lot of things are tied to the name of event processor.
         raise NotImplementedError
 
     async def process_event(self, domain_event: DomainEvent, metadata: DomainEventMetadata) -> None:
-        routing = self.get_event_routing()
+        routing = self.get_event_routing()  # TODO - rebuilds event routing each time, smells
         handler = routing.get(type(domain_event))
         if handler is not None:
             await handler(domain_event, metadata)
@@ -66,6 +67,7 @@ class Application(EventProcessor):
 
 
 class Projection(EventProcessor):
+    # TODO - refactor projections in adapters, they still use old interface
     @abstractmethod
     async def drop(self) -> None:
         raise NotImplementedError
@@ -80,10 +82,15 @@ class Relay(EventProcessor):
 
 
 class EventProcessorRunner:
+    created = Signal(str)  # ID
+    started = Signal(str)  # ID
+    stopped = Signal(str)  # ID
+    failed = Signal(str, str)  # ID, exception
+
     class State(Enum):
         CREATED = 'created'
         RUNNING = 'running'
-        STOPPING = 'stoping'
+        STOPPING = 'stopping'
         STOPPED = 'stopped'
         FAILED = 'failed'
 
@@ -99,11 +106,15 @@ class EventProcessorRunner:
         self._task: asyncio.Task = None
 
     @property
+    def checkpoint_store(self) -> CheckpointStore:
+        return self._checkpoint_store
+
+    @property
     def state(self) -> State:
         return self._state
 
     async def _consume_subscription(self) -> None:
-        self._state = self.State.RUNNING
+        self._state = self.State.RUNNING  # TODO - should it really be here, maybe it is better to put it to start?
         while self.state == self.State.RUNNING:
             try:
                 event_store_event = await self._subscription.next_event()
@@ -114,6 +125,7 @@ class EventProcessorRunner:
                 await self._event_processor.process_event(domain_event=domain_message.event, metadata=domain_message.metadata)
                 await self._checkpoint_store.set_checkpoint(checkpoint)
             except StopAsyncIteration:
+                # TODO - When a subscription ends normally (StopAsyncIteration), the state stays RUNNING with a dead task. It should become STOPPED.
                 logger.debug(f'Subscription {self._subscription.name} stopped.')
                 break
             except Exception as e:
@@ -141,9 +153,11 @@ class EventProcessorRunner:
                 f'current_state - {self.state}'
             )
 
+        # TODO - BUG - if start is called twice then it will create two tasks
         self._task = asyncio.create_task(self._consume_subscription(), name=f'{self._event_processor.event_processor_name}_subscription_task')
 
     async def stop(self) -> None:
+        # TODO - BUG - raises error if runner failed
         if self.state != self.State.RUNNING:
             raise InvalidEventProcessorRunnerStateError(
                 f'Failed to stop {self.__class__.__qualname__} for event processor {self._event_processor.event_processor_name}: '
@@ -152,7 +166,12 @@ class EventProcessorRunner:
 
         self._state = self.State.STOPPING
         logger.info(f'Stopping {self.__class__.__qualname__} for event processor {self._event_processor.event_processor_name}')
+
+        # ------------------------------- #
+        # TODO - BUG - hangs on idle event store, the subscription should be stopped or task should be cancelled
         await self._task
+        # ------------------------------- #
+
         self._state = self.State.STOPPED
         logger.info(f'{self.__class__.__qualname__} for event processor {self._event_processor.event_processor_name} have been stopped.')
 

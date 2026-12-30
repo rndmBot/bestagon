@@ -55,8 +55,8 @@ class Aggregate(ABC):
         In your domain you can easily have aggregates that inherit from other aggregates, for example: Customer -> VIPCustomer.
         Such inheritance creates a dangerous situation when you create completely different entity that inherits
         domain events that belongs to parent, in our example VIPCustomer inherits events that are bound to Customer aggregate
-        ignoring the fact that these are completely different entities and they should define it's own set of events.
-        To prevent such situation from happening Bestagon enforses you to redefine events and reregister their types inside the child class.
+        ignoring the fact that these are completely different entities, and they should define its own set of events.
+        To prevent such situation from happening Bestagon enforces you to redefine events and reregister their types inside the child class.
         """
         super().__init_subclass__(**kwargs)
         for base in cls.__mro__[1:]:

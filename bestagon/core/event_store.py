@@ -50,7 +50,7 @@ class EventStoreEvent:
 
         - commit_position - the position of an event in a global sequence of events across the whole event store
         - stream_position - the position of an event in a specific stream.
-        - event_type - a string with a type of an event, for example 'AggregateCreated'
+        - event_type - a string with a type of event, for example 'AggregateCreated'
         - payload - contains a buiness specific information that answers what exactly have changed in your domain
         - metadata - contains non domain related information, for example timestamp when event created, id of aggregate that
           generated an event, etc.
@@ -67,7 +67,7 @@ class EventStoreEvent:
 @dataclass(frozen=True)
 class SubscriptionParameters:
     """
-    Each storage technology provides it's own set of parameters for subscription and this class should be
+    Each storage technology provides its own set of parameters for subscription and this class should be
     reimplemented to provide subscription parameters for the specific technology, for example Kurrent event store or SQLite database.
     """
     pass
@@ -148,7 +148,7 @@ class EventStoreSubscription(ABC):
     async def next_event(self) -> EventStoreEvent:
         """
         When awaited the method should return the next event to be processed. If there are no new events in the
-        event store then then method should return control to the event loop until the new event appears.
+        event store then method should return control to the event loop until the new event appears.
         """
         raise NotImplementedError
 
@@ -264,7 +264,7 @@ class EventStore(ABC):
     @abstractmethod
     async def shutdown(self) -> None:
         """
-        This method can be reimplemented in case when you finishing to work with event store to release resources and
+        This method can be reimplemented in case you finishing to work with event store to release resources and
         finish the work gracefuly.
         """
         raise NotImplementedError

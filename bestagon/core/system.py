@@ -2,43 +2,46 @@ import datetime
 import logging
 from abc import ABC
 from dataclasses import dataclass
-from enum import Enum
-from typing import Any, Tuple, Dict
+from typing import Any, Tuple, List, cast
 from uuid import uuid4
 
 from bestagon.core.checkpoint_store import CheckpointStore
-from bestagon.core.event_processor import Application, Projection
+from bestagon.core.event_processor import Application, Projection, EventProcessor, EventProcessorRunner, Automation, Relay
 from bestagon.core.event_store import EventStore
+from bestagon.core.exceptions import BestagonError
 from bestagon.core.message import Command, Query, TracingMetadata, CommandMetadata, CommandMessage
 from bestagon.core.registry import command_handler_registry, query_handler_registry
+from bestagon.core.repository import EventSourcedRepository
 
 logger = logging.getLogger(__name__)
 
 
-class SystemStatus(Enum):
-    ONLINE = 'online'
-    WARNING = 'warning'
+class EventProcessorNameError(BestagonError):
+    pass
 
 
 @dataclass(frozen=True)
-class SystemHealth:
-    status: SystemStatus
-    application_status: Dict[str, bool]
-    projection_status: Dict[str, bool]
+class EventProcessorEnvelope:
+    event_processor: EventProcessor
+    runner: EventProcessorRunner | None
 
 
 class EventSourcedSystem(ABC):
-    # TODO - IDEA - make add_application/projection synchronous and add apps to queue, on initialization it should be consumed and apps should be initialized
-
     def __init__(self, event_store: EventStore, checkpoint_store: CheckpointStore):
         self._event_store = event_store
         self._checkpoint_store = checkpoint_store
-        self._applications: Dict[str, Application] = dict()
-        self._projections: Dict[str, Projection] = dict()
+        self._repository = EventSourcedRepository(event_store=self._event_store)
+
+        self._envelopes: List[EventProcessorEnvelope] = list()
 
     @property
     def applications(self) -> Tuple[Application, ...]:
-        apps = tuple(self._applications.values())
+        apps = tuple(envelope.event_processor for envelope in self._envelopes if isinstance(envelope.event_processor, Application))
+        return apps
+
+    @property
+    def automations(self) -> Tuple[Automation, ...]:
+        apps = tuple(envelope.event_processor for envelope in self._envelopes if isinstance(envelope.event_processor, Automation))
         return apps
 
     @property
@@ -51,22 +54,49 @@ class EventSourcedSystem(ABC):
 
     @property
     def projections(self) -> Tuple[Projection, ...]:
-        projs = tuple(self._projections.values())
+        projs = tuple(envelope.event_processor for envelope in self._envelopes if isinstance(envelope.event_processor, Projection))
         return projs
 
-    async def add_application(self, app: Application) -> None:
-        if app.name in self._applications:
-            raise ValueError(f'Application with name {app.name} have already been added to the system')
-        await app.subscribe_to(self.event_store)
-        self._applications[app.name] = app
-        # TODO - the system should stop if there is a failure in any application
+    @property
+    def relays(self) -> Tuple[Relay, ...]:
+        relays = tuple(envelope.event_processor for envelope in self._envelopes if isinstance(envelope.event_processor, Relay))
+        return relays
 
-    async def add_projection(self, proj: Projection) -> None:
-        if proj.name in self._projections:
-            raise ValueError(f'Projection with name {proj.name} have already been added to the system')
-        await proj.initialize()
-        await proj.subscribe_to(self.event_store)
-        self._projections[proj.name] = proj
+    @property
+    def repository(self) -> EventSourcedRepository:
+        return self._repository
+
+    async def _init_envelope(self, envelope: EventProcessorEnvelope) -> None:
+        await envelope.event_processor.initialize()
+        if envelope.runner is not None:
+            await envelope.runner.subscribe(self.event_store)
+            await envelope.runner.start()
+
+    @staticmethod
+    async def _shutdown_envelope(envelope: EventProcessorEnvelope) -> None:
+        if envelope.runner is not None:
+            await envelope.runner.stop()
+        await envelope.event_processor.shutdown()
+
+    def add_event_processor(self, proc: EventProcessor) -> None:
+        existing_names = tuple(envelope.event_processor.event_processor_name for envelope in self._envelopes)
+        if proc.event_processor_name in existing_names:
+            raise EventProcessorNameError(
+                f'Failed to add event processor "{proc.event_processor_name}": '
+                f'event processor with name "{proc.event_processor_name}" was already added to the system.'
+            )
+
+        if not proc.get_event_routing():
+            logger.info(
+                f'No runner created for event processor "{proc.event_processor_name}": '
+                f'the event processor\'s event routing is empty.'
+            )
+            runner = None
+        else:
+            runner = EventProcessorRunner(event_processor=proc, checkpoint_store=self.checkpoint_store)
+
+        envelope = EventProcessorEnvelope(event_processor=proc, runner=runner)
+        self._envelopes.append(envelope)
 
     @staticmethod
     async def execute_command(command: Command, tracing_metadata: TracingMetadata | None) -> None:
@@ -102,46 +132,40 @@ class EventSourcedSystem(ABC):
         result = await query_handler(query)
         return result
 
-    def get_health(self) -> SystemHealth:
-        running_apps = sum([app.running for app in self.applications])
-        running_projs = sum([proj.running for proj in self.projections])
-
-        if running_apps != len(self.applications):
-            status = SystemStatus.WARNING
-        elif running_projs != len(self.projections):
-            status = SystemStatus.WARNING
-        else:
-            status = SystemStatus.ONLINE
-
-        health = SystemHealth(
-            status=status,
-            application_status={app.name: app.running for app in self.applications},
-            projection_status={proj.name: proj.running for proj in self.projections}
-        )
-        return health
-
-    def get_projection(self, name: str) -> Projection:
-        projection = self._projections.get(name)
-        if projection is None:
-            raise ValueError(f'No projection with name {name} found')
-        return projection
-
     async def initialize(self) -> None:
+        # TODO - BUG - not safe to call twice, fixit
+
         self.register_command_handlers()
         self.register_query_handlers()
         self.register_aggregate_types()
         self.register_event_types()
-        await self.event_store.initialize()
-        await self.checkpoint_store.initialize()
+
+        for envelope in self._envelopes:
+            await self._init_envelope(envelope)
 
     async def rebuild_projection(self, name: str) -> None:
-        projection = self.get_projection(name)
-        checkpoint_name = projection.get_checkpoint_name()
-        await projection.stop()
-        await projection.drop()
-        await projection.checkpoint_store.delete_checkpoint(checkpoint_name)
-        await projection.subscribe_to(self.event_store)
-        logger.info(f'Projection {name} rebuild started')
+        # TODO - maybe it should be a part of some other component?
+        for envelope in self._envelopes:
+            conditions = (
+                isinstance(envelope.event_processor, Projection),
+                envelope.event_processor.event_processor_name == name
+            )
+            if all(conditions):
+                break
+        else:
+            raise ValueError(
+                f'Failed to rebuild projection "{name}": '
+                f'no projection with name "{name}" found.'
+            )
+
+        if envelope.runner is not None:
+            checkpoint_name = envelope.runner.get_checkpoint_name()
+            projection = cast(Projection, envelope.event_processor)
+            await envelope.runner.stop()
+            await projection.drop()
+            await envelope.runner.checkpoint_store.delete_checkpoint(name=checkpoint_name)
+            await envelope.runner.subscribe(self.event_store)
+            await envelope.runner.start()
 
     def register_aggregate_types(self) -> None:
         pass
@@ -156,11 +180,5 @@ class EventSourcedSystem(ABC):
         pass
 
     async def shutdown(self) -> None:
-        for app in self.applications:
-            await app.stop()
-
-        for proj in self.projections:
-            await proj.stop()
-
-        await self.event_store.shutdown()
-        await self.checkpoint_store.close()
+        for envelope in self._envelopes:
+            await self._shutdown_envelope(envelope)
