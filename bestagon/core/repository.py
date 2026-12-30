@@ -1,13 +1,13 @@
 import datetime
 import logging
-from typing import List, Union, Type
+from typing import List, Type
 from uuid import uuid4
 
 from bestagon.core.aggregate import Aggregate
 from bestagon.core.event_store import EventStore
 from bestagon.core.exceptions import BestagonError
 from bestagon.core.mapper import to_domain_message, to_new_event_store_event
-from bestagon.core.message import DomainMessage, CommandMessage, DomainEventMetadata
+from bestagon.core.message import DomainMessage, DomainEventMetadata, CommandMetadata
 from bestagon.core.registry import aggregate_type_registry, event_type_registry
 
 logger = logging.getLogger(__name__)
@@ -75,7 +75,7 @@ class EventSourcedRepository:
             aggregate.mutate(message)
         return aggregate
 
-    async def save(self, aggregate: Aggregate, trigger_message: Union[DomainMessage, CommandMessage]) -> None:
+    async def save(self, aggregate: Aggregate, command_metadata: CommandMetadata) -> None:
         pending_events = aggregate.pending_events
         if not pending_events:
             logger.debug(f'No new events to save for aggregate {aggregate.__class__.__qualname__} - {aggregate.aggregate_id}')
@@ -90,13 +90,7 @@ class EventSourcedRepository:
             # TODO - metadata creation process should be improved
             #   as an idea it should be extracted to a separate component, for example MetadataFactory,
             #   that will be responsible for creation, serialization and deserialization of metadata
-            if isinstance(trigger_message, DomainMessage):
-                causation_id = trigger_message.metadata.event_id
-            elif isinstance(trigger_message, CommandMessage):
-                causation_id = trigger_message.metadata.command_id
-            else:
-                raise TypeError(f'Invalid trigger message type: {type(trigger_message)}')
-
+            causation_id = command_metadata.command_id
             metadata = DomainEventMetadata(
                 timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
                 event_id=str(uuid4()),
@@ -105,7 +99,7 @@ class EventSourcedRepository:
                 aggregate_version=pending_event.aggregate_version,
                 aggregate_type=aggregate_type_registry.get_canonic_aggregate_type(type(aggregate)),
 
-                correlation_id=trigger_message.metadata.correlation_id,
+                correlation_id=command_metadata.correlation_id,
                 causation_id=causation_id
             )
             # ----------------------------------------- #

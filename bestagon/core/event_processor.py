@@ -1,174 +1,196 @@
 import asyncio
 import logging
-from abc import abstractmethod, ABC
-from asyncio import CancelledError
-from typing import Union, Dict, Type, Callable
+from abc import ABC, abstractmethod
+from enum import Enum
+from typing import Dict, Type, Callable
 
-from bestagon.core.aggregate import DomainEvent
+from bestagon.core.aggregate import Aggregate
 from bestagon.core.checkpoint_store import CheckpointStore, Checkpoint
-from bestagon.core.event_store import EventStoreSubscription, EventStore
+from bestagon.core.event_store import EventStore, EventStoreSubscription
+from bestagon.core.exceptions import InvalidDomainEventTypeException, BestagonError
 from bestagon.core.mapper import to_domain_message
-from bestagon.core.message import DomainMessage
+from bestagon.core.message import DomainEvent, DomainEventMetadata, CommandMetadata
 from bestagon.core.registry import event_type_registry
 from bestagon.core.repository import EventSourcedRepository
 
 logger = logging.getLogger(__name__)
 
 
-# TODO - TOP PRIORITY - the event processor if fragile, the entire module should be reviewed and refactored
+class InvalidEventProcessorRunnerStateError(BestagonError):
+    pass
+
+
+class EmptyEventRoutingError(BestagonError):
+    pass
 
 
 class EventProcessor(ABC):
-    def __init__(self, checkpoint_store: CheckpointStore):
-        self._checkpoint_store = checkpoint_store
-        self._subscription: Union[EventStoreSubscription, None] = None
-        self._subscription_task: Union[asyncio.Task, None] = None
-
     @property
-    def checkpoint_store(self) -> CheckpointStore:
-        return self._checkpoint_store
-
-    @property
-    def name(self) -> str:
-        return self.get_name()
-
-    @property
-    def running(self) -> bool:
-        if self.subscription is None:
-            return True
-        return self.subscription.is_running()
-
-    @property
-    def subscription(self) -> Union[EventStoreSubscription, None]:
-        return self._subscription
+    def event_processor_name(self) -> str:
+        return self.get_event_processor_name()
 
     @abstractmethod
     def get_event_routing(self) -> Dict[Type[DomainEvent], Callable]:
         """Reimplement to provide reaction to the specific domain event"""
         raise NotImplementedError
 
+    @abstractmethod
+    def get_event_processor_name(self) -> str:
+        # TODO - smells
+        raise NotImplementedError
+
+    async def process_event(self, domain_event: DomainEvent, metadata: DomainEventMetadata) -> None:
+        routing = self.get_event_routing()
+        handler = routing.get(type(domain_event))
+        if handler is not None:
+            await handler(domain_event, metadata)
+        else:
+            raise InvalidDomainEventTypeException(
+                f'Failed to process event {type(domain_event)} for {self.event_processor_name} event processor: '
+                f'provided event is not present in the event routing.'
+            )
+
+    async def initialize(self) -> None:
+        pass
+
+    async def shutdown(self) -> None:
+        pass
+
+
+class Application(EventProcessor):
+    def __init__(self, repository: EventSourcedRepository):
+        self._repository = repository
+
+    async def save(self, aggregate: Aggregate, command_metadata: CommandMetadata) -> None:
+        await self._repository.save(aggregate=aggregate, command_metadata=command_metadata)
+
+
+class Projection(EventProcessor):
+    @abstractmethod
+    async def drop(self) -> None:
+        raise NotImplementedError
+
+
+class Automation(EventProcessor):
+    pass
+
+
+class Relay(EventProcessor):
+    pass
+
+
+class EventProcessorRunner:
+    class State(Enum):
+        CREATED = 'created'
+        RUNNING = 'running'
+        STOPPING = 'stoping'
+        STOPPED = 'stopped'
+        FAILED = 'failed'
+
+    # TODO - error policy
+    # TODO - retry policy
+
+    def __init__(self, event_processor: EventProcessor, checkpoint_store: CheckpointStore):
+        self._event_processor = event_processor
+        self._checkpoint_store = checkpoint_store
+        self._state = self.State.CREATED
+
+        self._subscription: EventStoreSubscription = None
+        self._task: asyncio.Task = None
+
+    @property
+    def state(self) -> State:
+        return self._state
+
+    async def _consume_subscription(self) -> None:
+        self._state = self.State.RUNNING
+        while self.state == self.State.RUNNING:
+            try:
+                event_store_event = await self._subscription.next_event()
+                domain_message = to_domain_message(event_store_event=event_store_event)
+                checkpoint = Checkpoint(name=self.get_checkpoint_name(), value=event_store_event.commit_position)
+
+                # TODO - the system currently assumes that each event handler is idempotent, address this problem in future versions
+                await self._event_processor.process_event(domain_event=domain_message.event, metadata=domain_message.metadata)
+                await self._checkpoint_store.set_checkpoint(checkpoint)
+            except StopAsyncIteration:
+                logger.debug(f'Subscription {self._subscription.name} stopped.')
+                break
+            except Exception as e:
+                # TODO - exeptions should be handled according to error policy
+                # TODO - retries should be handler according to retry policy
+                logger.warning(
+                    f'ACHTUNG - {self.__class__.__qualname__} for event processor {self._event_processor.event_processor_name} critically failed: '
+                )
+                logger.exception(e)
+                self._state = self.State.FAILED
+
     def get_checkpoint_name(self) -> str:
         return f'{self.get_subscription_name()}_checkpoint'
 
     def get_subscription_name(self) -> str:
-        return f'{self.get_name()}_subscription'
+        # TODO - still dangerous - change the event processor name and everything all events will be replayed from start
+        return f'{self._event_processor.get_event_processor_name()}_subscription'
 
-    async def process_domain_message(self, domain_message: DomainMessage) -> None:
-        routing = self.get_event_routing()
-        if not routing:
-            logger.warning(f'Empty event routing for event_processor {self.name}')
-        handler = routing.get(type(domain_message.event))
-        if handler is not None:
-            await handler(domain_message)
+    async def start(self) -> None:
+        allowed_states = (self.State.CREATED, self.State.STOPPED)
+        if self.state not in allowed_states:
+            raise InvalidEventProcessorRunnerStateError(
+                f'Failed to start {self.__class__.__qualname__} for event processor {self._event_processor.event_processor_name}: '
+                f'event processor runner can only be started from {allowed_states} states, '
+                f'current_state - {self.state}'
+            )
 
-    async def _consume_subscription(self) -> None:
-        while self.subscription.is_running():
-            try:
-                event_store_event = await self.subscription.next_event()
-                domain_message = to_domain_message(event_store_event=event_store_event)
-                checkpoint = Checkpoint(
-                    name=self.get_checkpoint_name(),
-                    value=event_store_event.commit_position
-                )
-
-                # ------------------------------ #
-                # TODO - ACHTUNG - dangerous, what if only one operation will be completed???
-                #  Should be executed in a single transaction (how??? there are no Trasactions in event sourcing)
-                await self.process_domain_message(domain_message=domain_message)
-                await self.checkpoint_store.set_checkpoint(checkpoint)
-                # ------------------------------ #
-            except StopAsyncIteration:
-                logger.debug(f'Subscription {self.subscription.name} stopped.')
-                break
-            except Exception as e:
-                # TODO - ACHTUNG - the event processor is silently stopped on exception, there should be another way to handle exceptions
-                logger.warning(f'ACHTUNG - event processor {self.name} critically failed:')
-                logger.exception(e)
-                await self.subscription.stop()
-                raise e
-
-    @abstractmethod
-    def get_name(self) -> str:
-        raise NotImplementedError
+        self._task = asyncio.create_task(self._consume_subscription(), name=f'{self._event_processor.event_processor_name}_subscription_task')
 
     async def stop(self) -> None:
-        if self.subscription is None:
-            return
-        if self.subscription.is_running():
-            await self.subscription.stop()
-        if not self._subscription_task.done():
-            self._subscription_task.cancel()
+        if self.state != self.State.RUNNING:
+            raise InvalidEventProcessorRunnerStateError(
+                f'Failed to stop {self.__class__.__qualname__} for event processor {self._event_processor.event_processor_name}: '
+                f'only {self.State.RUNNING} event processor runner can be stopped.'
+            )
 
-        try:
-            await self._subscription_task
-        except CancelledError:
-            logger.debug(f'Task {self._subscription_task.get_name()} cancelled')
+        self._state = self.State.STOPPING
+        logger.info(f'Stopping {self.__class__.__qualname__} for event processor {self._event_processor.event_processor_name}')
+        await self._task
+        self._state = self.State.STOPPED
+        logger.info(f'{self.__class__.__qualname__} for event processor {self._event_processor.event_processor_name} have been stopped.')
 
-        self._subscription = None
-        self._subscription_task = None
+    async def subscribe(self, event_store: EventStore) -> None:
+        if self.state not in (self.State.CREATED, self.State.STOPPED):
+            raise InvalidEventProcessorRunnerStateError(
+                f'Failed to subscribe to event store for event processor {self._event_processor.event_processor_name}: '
+                f'event processor runner should be "{self.State.STOPPED.value}" or "{self.State.CREATED}" '
+                f'to be able to subscribe to event store.'
+            )
 
-    async def subscribe_to(self, event_store: EventStore) -> None:
-        if self.subscription is not None:
-            logger.info(f'AggregateEvent processor {self.name} already have a running subscription.')
-            return
-
+        # Get event types to subscribe to
         event_types = list()
-        for event_class in self.get_event_routing().keys():
+        for event_class in self._event_processor.get_event_routing().keys():
             types = event_type_registry.get_event_types(event_class)
             event_types.extend(types)
 
+        # Do not subscribe if event routing is empty
         if not event_types:
-            logger.warning(f'Subscription cancelled. AggregateEvent processor {self.name} have no declared events to listen to.')
-            return
+            raise EmptyEventRoutingError(
+                f'Failed to subscribe to event store for event processor {self._event_processor.event_processor_name}: '
+                f'event processor\'s event routing is empty, nothing to subscribe to.'
+            )
 
-        subscription_name = self.get_subscription_name()
-        checkpoint_name = self.get_checkpoint_name()
+        # Stop the existing subscription
+        if self._subscription is not None and self._subscription.is_running():
+            logger.info(f'{self.__class__.__qualname__} "{self._event_processor.event_processor_name}": '
+                        f'stopping existing subscription...')
+            await self._subscription.stop()
 
-        checkpoint = await self.checkpoint_store.get_checkpoint(name=checkpoint_name)
-        subscription = await event_store.create_subscription_to_events(subscription_name=subscription_name,
-                                                                       event_types=event_types,
-                                                                       last_commit_position=checkpoint.value)
-
+        last_checkpoint = await self._checkpoint_store.get_checkpoint(name=self.get_checkpoint_name())
+        subscription = await event_store.create_subscription_to_events(
+            subscription_name=self.get_subscription_name(),
+            event_types=event_types,
+            last_commit_position=last_checkpoint.value
+        )
         self._subscription = subscription
-        self._subscription_task = asyncio.create_task(self._consume_subscription(), name=f'{self.name}_subscription_task')
-        logger.info(f'AggregateEvent processor {self.name} subscribed to event store.')
-
-
-class Application(EventProcessor):
-    """
-    The next step after you define your aggregates is to write an application.
-    Aggregates serve as a central place for business logic, but they are nothing on their own. Aggregates should be able to communicate with other aggregates and be a part
-    of use cases. This is where applcation comes in.
-
-    Application is the place where you implement your use cases, starting from simple things like creation of aggregates and ending with complex cases which can involve
-    interaction between multiple aggregates.
-    """
-
-    def __init__(self, repository: EventSourcedRepository, checkpoint_store: CheckpointStore):
-        super().__init__(checkpoint_store=checkpoint_store)
-        self._repository = repository
-
-    @property
-    def repository(self) -> EventSourcedRepository:
-        return self._repository
-
-
-class Projection(EventProcessor):
-    """
-    The event store contains all the events that happened in the system, it is so called source of truth that shows what have
-    happened in the past, but it is difficult and not practical to query event store and get insights about the state of the system.
-    The Projection class solves this problem by giving a possibility to create optimized read models that can be used to provide different kinds of information
-    about the system and can be easily queried using different query languages like SQL, Cypher etc.
-    """
-    # TODO - Projections should give a possibility to provide stats about how it is doing
-    # TODO - Projection stats should be accessed through REST API http://localhost/projectionStats/CountByDocument
-
-    @abstractmethod
-    async def drop(self) -> None:
-        """
-        Reimplement to provide logic of removing all the data from the projection.
-        """
-        raise NotImplementedError
-
-    async def initialize(self) -> None:
-        pass
+        logger.info(
+            f'{self.__class__.__qualname__} for event processor {self._event_processor.event_processor_name} '
+            f'subscribed to event store from position "{last_checkpoint.value}"'
+        )

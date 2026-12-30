@@ -58,6 +58,10 @@ class IntegrityError(BestagonError):
     pass
 
 
+class InvalidDomainEventTypeException(BestagonError):
+    pass
+
+
 class LegacyAggregateTypeAlreadyRegisteredError(BestagonError):
     pass
 

@@ -22,6 +22,7 @@ class Aggregate(ABC):
     """
 
     # TODO - aggregate should also contain Deleted event
+    # TODO - is it possible to make aggregate even more simple bu detaching aggregate version and moving it to persistence mechanism?
 
     INITIAL_VERSION = 0
 
@@ -82,7 +83,7 @@ class Aggregate(ABC):
         return self._aggregate_version
 
     @property
-    def original_version(self) -> int:
+    def original_version(self) -> int | None:
         # TODO - rename it into original_aggregate_version
         return self._original_version
 
@@ -201,6 +202,7 @@ class Aggregate(ABC):
         """
         The method is used by framework on aggregate reconstruction stage and should not be called directly.
         """
+        # TODO - add here a check to make sure that the aggregate version is strictly 1 more than the current version of the aggregate
         if not isinstance(message.event, self.AggregateEvent):
             raise TypeError(
                 f'Failed to mutate aggregate {self.__class__.__qualname__} with event {message.event.__class__.__qualname__}: '
